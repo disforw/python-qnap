@@ -26,6 +26,17 @@ All notable changes to `qnap-client` will be documented here.
   both account types, when the `net` block is absent or empty. Tested
   against a real, sanitised response
   (`tests/fixtures/quts_hero_bandwidth.xml`).
+- `get_drive_health()` returned 12 of 18 drives, all with an empty `health`,
+  on QuTS hero (TS-h1887XU-RP, h5.2.10 and h6.0.3). There is no
+  `hdList/hdInfo` block there, and the flat sysinfo keys cover only the 3.5"
+  bays. Now asks `disk/qsmart.cgi?func=all_hd_data` before falling back to
+  the flat keys. It lists every installed drive with `Health`, `Model` and
+  temperature, so QTS 5.2.x should get a real `health` from it too. Drives
+  are numbered by their slot in `HDNo`, and `model` is the drive's model
+  rather than the bay label. On a NAS that was served by the flat keys the
+  numbers can change: on this one the 2.5" bays are slots 1 to 6, so the
+  3.5" bays move from 1-12 to 7-18. Tested against a real, sanitised
+  response (`tests/fixtures/quts_hero_qsmart.xml`).
 
 ## [1.1.3] - 2026-12-05
 

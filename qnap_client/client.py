@@ -488,6 +488,16 @@ class QnapClient:
         if results:
             return results
 
+        # No hdList/hdInfo block (QTS 5.2.x, QuTS hero): ask the SMART page,
+        # which has every drive with its health. If this firmware doesn't
+        # serve that, carry on with the flat sysinfo keys below, as before.
+        try:
+            results = await self._get_smart_drives()
+        except (aiohttp.ClientResponseError, QnapAPIError) as exc:
+            _LOGGER.debug("SMART drive list unavailable: %s", exc)
+        if results:
+            return results
+
         # QTS 5.2.x (confirmed live on a TS-464eU) has no hdList/hdInfo block
         # at all. Per-drive temperature and metadata are flat numbered keys
         # directly on func/ownContent/root instead (tempc{n}, hd_pd_alias{n},
@@ -514,6 +524,66 @@ class QnapClient:
                     drive_number=i,
                     model=inner.get(f"hd_pd_alias{i}", ""),
                     health="",
+                    temperature=temp,
+                )
+            )
+        return results
+
+    async def _get_smart_drives(self) -> list[DriveHealth]:
+        """Return every drive from the SMART page, with its health.
+
+        Second source for get_drive_health(). disk/qsmart.cgi?func=all_hd_data
+        (captured from a TS-h1887XU-RP on QuTS hero h5.2.10, same on h6.0.3)
+        has one Disk_Info/entry per installed drive, with Health, Model and
+        Temperature/oC. It is the request python-qnapstats makes for drive
+        health. On that NAS the flat sysinfo keys cover only the 12 3.5" bays
+        of its 18 drives, and carry no health.
+
+        HDNo is "enclosure:slot" ("0:7"). Drives in the NAS itself (enclosure
+        0) keep their slot number. Anything else takes the next free number.
+        """
+        text = await self._get("/cgi-bin/disk/qsmart.cgi", {"func": "all_hd_data"})
+        root = self._root(text)
+        disk_info = root.get("Disk_Info") if isinstance(root, dict) else None
+        entries = disk_info.get("entry", []) if isinstance(disk_info, dict) else []
+        if isinstance(entries, dict):
+            entries = [entries]
+
+        parsed: list[tuple[int | None, dict[str, Any]]] = []
+        used: set[int] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            enclosure, _, slot = str(entry.get("HDNo") or "").rpartition(":")
+            number: int | None = None
+            if enclosure in ("", "0") and slot.isdigit() and int(slot) not in used:
+                number = int(slot)
+                used.add(number)
+            parsed.append((number, entry))
+
+        results: list[DriveHealth] = []
+        next_free = 1
+        for number, entry in parsed:
+            if number is None:
+                while next_free in used:
+                    next_free += 1
+                number = next_free
+                used.add(number)
+
+            temp_block = entry.get("Temperature")
+            temp_raw = temp_block.get("oC") if isinstance(temp_block, dict) else None
+            try:
+                temp: int | None = (
+                    int(temp_raw) if temp_raw not in (None, "", "--") else None
+                )
+            except (ValueError, TypeError):
+                temp = None
+
+            results.append(
+                DriveHealth(
+                    drive_number=number,
+                    model=entry.get("Model") or "",
+                    health=entry.get("Health") or "",
                     temperature=temp,
                 )
             )

@@ -27,6 +27,7 @@ RE_NET_USAGE = re.compile(
 RE_BANDWIDTH = re.compile(
     r"http://192\.168\.1\.100:8080/cgi-bin/management/chartReq\.cgi.*chart_func=bandwidth.*"
 )
+RE_QSMART = re.compile(r"http://192\.168\.1\.100:8080/cgi-bin/disk/qsmart\.cgi.*")
 
 LOGIN_OK = """<?xml version="1.0" encoding="UTF-8"?>
 <QDocRoot><authPassed>1</authPassed><authSid>abc123sid</authSid></QDocRoot>"""
@@ -294,11 +295,13 @@ async def test_drive_health_qts52_flat_sysinfo_keys(client: QnapClient) -> None:
     entities created at all) because the parser only looked for a
     hdList/hdInfo block that doesn't exist on this firmware. Also confirms
     a non-installed slot (disk_installed3=0) is skipped and health stays
-    empty rather than being guessed.
+    empty rather than being guessed. The SMART page is tried first and not
+    served here, so the flat keys are still the last resort.
     """
     with aioresponses() as m:
         m.post(LOGIN_URL, body=LOGIN_OK)
         m.get(RE_SYSINFO, body=HD_SMART_QTS52_FLAT)
+        m.get(RE_QSMART, status=404)
         await client._ensure_session()
         await client.login()
         drives = await client.get_drive_health()
@@ -310,6 +313,60 @@ async def test_drive_health_qts52_flat_sysinfo_keys(client: QnapClient) -> None:
     assert drive1.temperature == 30
     assert drive1.model == '3.5" SATA SSD 1'
     assert drive1.health == ""
+
+
+@pytest.mark.asyncio
+async def test_drive_health_quts_hero_smart_page(client: QnapClient) -> None:
+    """get_drive_health reads every drive, with health, from the SMART page.
+
+    Regression test: a TS-h1887XU-RP with 18 drives returned 12, all with an
+    empty health, because the flat sysinfo keys cover only its 3.5" bays.
+    Both fixtures are real responses from that NAS (QuTS hero h5.2.10) with
+    the hostname, serial numbers and addresses replaced.
+    """
+    sysinfo = (FIXTURES / "quts_hero_sysinfo.xml").read_text(encoding="utf-8")
+    qsmart = (FIXTURES / "quts_hero_qsmart.xml").read_text(encoding="utf-8")
+    with aioresponses() as m:
+        m.post(LOGIN_URL, body=LOGIN_OK)
+        m.get(RE_SYSINFO, body=sysinfo)
+        m.get(RE_QSMART, body=qsmart)
+        await client._ensure_session()
+        await client.login()
+        drives = await client.get_drive_health()
+    assert [d.drive_number for d in drives] == list(range(1, 19))
+    assert all(d.health == "OK" for d in drives)
+    assert drives[0] == DriveHealth(
+        drive_number=1, model="SSD 870 EVO 1TB", health="OK", temperature=48
+    )
+    assert drives[17].model == "ST16000NM000J-2TW103"
+    assert drives[17].temperature is not None
+
+
+@pytest.mark.asyncio
+async def test_drive_health_smart_page_numbering(client: QnapClient) -> None:
+    """Drives keep their slot number; an expansion unit's drives follow on.
+
+    Hand-written: slots 1 and 3 of the NAS (slot 2 empty), then a drive in
+    expansion unit 1 whose own slot number is already taken.
+    """
+    qsmart = """<?xml version="1.0" encoding="UTF-8"?>
+<QDocRoot><Disk_Info>
+  <entry><HDNo>0:1</HDNo><Model>A</Model><Health>OK</Health><Temperature><oC>30</oC></Temperature></entry>
+  <entry><HDNo>0:3</HDNo><Model>B</Model><Health>Warning</Health><Temperature><oC>--</oC></Temperature></entry>
+  <entry><HDNo>1:1</HDNo><Model>C</Model><Health>OK</Health></entry>
+</Disk_Info></QDocRoot>"""
+    with aioresponses() as m:
+        m.post(LOGIN_URL, body=LOGIN_OK)
+        m.get(RE_SYSINFO, body=HD_SMART_QTS52_FLAT)
+        m.get(RE_QSMART, body=qsmart)
+        await client._ensure_session()
+        await client.login()
+        drives = await client.get_drive_health()
+    assert drives == [
+        DriveHealth(drive_number=1, model="A", health="OK", temperature=30),
+        DriveHealth(drive_number=3, model="B", health="Warning", temperature=None),
+        DriveHealth(drive_number=2, model="C", health="OK", temperature=None),
+    ]
 
 
 @pytest.mark.asyncio
