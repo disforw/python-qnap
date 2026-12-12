@@ -9,6 +9,7 @@ from .exceptions import (
     QnapAuthError,
     QnapConnectionError,
     QnapError,
+    QnapPermissionError,
     QnapTimeoutError,
 )
 from .models import (
@@ -22,19 +23,21 @@ from .models import (
     NasData,
     NetworkInterface,
     PowerSupply,
+    StoragePool,
     SystemHealth,
     SystemInfo,
     VolumeStats,
 )
 
-__version__ = "1.1.3"
+__version__ = "1.2.1"
 
-__all__ = [
+__all__ = [  # noqa: RUF022 - grouped by kind (client/exceptions/models), not alphabetical
     "QnapClient",
     "ContainerStationClient",
     # Exceptions
     "QnapError",
     "QnapAuthError",
+    "QnapPermissionError",
     "QnapConnectionError",
     "QnapTimeoutError",
     "QnapAPIError",
@@ -46,6 +49,7 @@ __all__ = [
     "NetworkInterface",
     "DriveHealth",
     "VolumeStats",
+    "StoragePool",
     "FirmwareUpdate",
     "FanStatus",
     "PowerSupply",
