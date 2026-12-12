@@ -623,16 +623,6 @@ class QnapClient:
         if results:
             return results
 
-        # No hdList/hdInfo block (QTS 5.2.x, QuTS hero): ask the SMART page,
-        # which has every drive with its health. If this firmware doesn't
-        # serve that, carry on with the flat sysinfo keys below, as before.
-        try:
-            results = await self._get_smart_drives()
-        except (aiohttp.ClientResponseError, QnapAPIError) as exc:
-            _LOGGER.debug("SMART drive list unavailable: %s", exc)
-        if results:
-            return results
-
         # QTS 5.2.x (confirmed live on a TS-464eU) has no hdList/hdInfo block
         # at all. Per-drive temperature and metadata are flat numbered keys
         # directly on func/ownContent/root instead (tempc{n}, hd_pd_alias{n},
@@ -662,20 +652,28 @@ class QnapClient:
                     temperature=temp,
                 )
             )
-        return results
 
-    async def _get_smart_drives(self) -> list[DriveHealth]:
-        """Return every drive from the SMART page, with its health.
+        # The SMART page has the health the flat keys lack, and the drives
+        # they leave out. If this firmware doesn't serve it, the flat keys
+        # are the answer, as before.
+        try:
+            smart = await self._get_smart_entries()
+        except (QnapAPIError, QnapPermissionError) as exc:
+            _LOGGER.debug("SMART drive list unavailable: %s", exc)
+            return results
+        return self._add_smart_data(results, disk_num, smart)
 
-        Second source for get_drive_health(). disk/qsmart.cgi?func=all_hd_data
-        (captured from a TS-h1887XU-RP on QuTS hero h5.2.10, same on h6.0.3)
-        has one Disk_Info/entry per installed drive, with Health, Model and
-        Temperature/oC. It is the request python-qnapstats makes for drive
-        health. On that NAS the flat sysinfo keys cover only the 12 3.5" bays
-        of its 18 drives, and carry no health.
+    async def _get_smart_entries(self) -> list[dict[str, Any]]:
+        """Return the SMART page's entry for each installed drive.
 
-        HDNo is "enclosure:slot" ("0:7"). Drives in the NAS itself (enclosure
-        0) keep their slot number. Anything else takes the next free number.
+        disk/qsmart.cgi?func=all_hd_data (captured from a TS-h1887XU-RP on
+        QuTS hero h5.2.10, same on h6.0.3) has one Disk_Info/entry per drive
+        slot, with Disk_Alias, HDNo, Health, Model and Temperature/oC. It is
+        the request python-qnapstats makes for drive health.
+
+        An empty slot is listed too (seen on a TS-464eU with two empty M.2
+        slots): Disk_Status -5, no Model, and Health "OK" all the same. Those
+        are left out, as python-qnapstats leaves out an entry with no Model.
         """
         text = await self._get("/cgi-bin/disk/qsmart.cgi", {"func": "all_hd_data"})
         root = self._root(text)
@@ -683,45 +681,93 @@ class QnapClient:
         entries = disk_info.get("entry", []) if isinstance(disk_info, dict) else []
         if isinstance(entries, dict):
             entries = [entries]
+        return [
+            entry
+            for entry in entries
+            if isinstance(entry, dict)
+            and entry.get("Model")
+            and str(entry.get("Disk_Status") or "").strip() != "-5"
+        ]
 
-        parsed: list[tuple[int | None, dict[str, Any]]] = []
-        used: set[int] = set()
+    @staticmethod
+    def _add_smart_data(
+        flat: list[DriveHealth], disk_num: int, entries: list[dict[str, Any]]
+    ) -> list[DriveHealth]:
+        """Add the SMART page's health, model and extra drives to the flat list.
+
+        The flat sysinfo keys decide the numbers, so a drive keeps the number
+        it had before the SMART page was read. A flat drive and its SMART
+        entry are the same bay when hd_pd_alias{n} equals Disk_Alias
+        ('3.5" SATA HDD 1' in both, on the TS-h1887XU-RP). HDNo can't be used
+        for that: it is "enclosure:slot", and there the six 2.5" bays are
+        slots 1-6, so the bay the flat keys call 1 is "0:7".
+
+        Drives the flat keys leave out (those 2.5" bays, or M.2 slots) follow
+        the flat ones, at disk_num + slot. A drive in an expansion unit takes
+        the next free number after that. They are added only when every flat
+        drive found its SMART entry. If the bay names don't line up there is
+        no telling which entries are extra drives.
+        """
+
+        def is_own(entry: dict[str, Any]) -> bool:
+            return str(entry.get("HDNo") or "").rpartition(":")[0] in ("", "0")
+
+        def temperature(entry: dict[str, Any]) -> int | None:
+            block = entry.get("Temperature")
+            raw = block.get("oC") if isinstance(block, dict) else None
+            try:
+                return int(raw) if raw not in (None, "", "--") else None
+            except (ValueError, TypeError):
+                return None
+
+        def drive(number: int, entry: dict[str, Any]) -> DriveHealth:
+            return DriveHealth(
+                drive_number=number,
+                model=entry.get("Model") or "",
+                health=entry.get("Health") or "",
+                temperature=temperature(entry),
+            )
+
+        by_alias: dict[str, dict[str, Any]] = {}
         for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            enclosure, _, slot = str(entry.get("HDNo") or "").rpartition(":")
-            number: int | None = None
-            if enclosure in ("", "0") and slot.isdigit() and int(slot) not in used:
-                number = int(slot)
-                used.add(number)
-            parsed.append((number, entry))
+            if is_own(entry) and entry.get("Disk_Alias"):
+                by_alias.setdefault(str(entry["Disk_Alias"]), entry)
 
         results: list[DriveHealth] = []
-        next_free = 1
-        for number, entry in parsed:
-            if number is None:
-                while next_free in used:
-                    next_free += 1
-                number = next_free
-                used.add(number)
+        matched: set[int] = set()
+        for flat_drive in flat:
+            entry = by_alias.get(flat_drive.model) if flat_drive.model else None
+            if entry is None or id(entry) in matched:
+                results.append(flat_drive)
+                continue
+            matched.add(id(entry))
+            merged = drive(flat_drive.drive_number, entry)
+            if merged.temperature is None:
+                merged.temperature = flat_drive.temperature
+            results.append(merged)
+        if len(matched) != len(flat):
+            return results
 
-            temp_block = entry.get("Temperature")
-            temp_raw = temp_block.get("oC") if isinstance(temp_block, dict) else None
-            try:
-                temp: int | None = (
-                    int(temp_raw) if temp_raw not in (None, "", "--") else None
-                )
-            except (ValueError, TypeError):
-                temp = None
+        used = {d.drive_number for d in results}
+        waiting: list[dict[str, Any]] = []
+        for entry in entries:
+            if id(entry) in matched:
+                continue
+            slot = str(entry.get("HDNo") or "").rpartition(":")[2]
+            if not (is_own(entry) and slot.isdigit()) or disk_num + int(slot) in used:
+                waiting.append(entry)
+                continue
+            used.add(disk_num + int(slot))
+            results.append(drive(disk_num + int(slot), entry))
 
-            results.append(
-                DriveHealth(
-                    drive_number=number,
-                    model=entry.get("Model") or "",
-                    health=entry.get("Health") or "",
-                    temperature=temp,
-                )
-            )
+        next_free = disk_num + 1
+        for entry in waiting:
+            while next_free in used:
+                next_free += 1
+            used.add(next_free)
+            results.append(drive(next_free, entry))
+
+        results.sort(key=lambda d: d.drive_number)
         return results
 
     async def get_volumes(self) -> list[VolumeStats]:
