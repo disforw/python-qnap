@@ -137,6 +137,20 @@ full existing test suite passes unmodified against this rewrite.
   both account types, when the `net` block is absent or empty. Tested
   against a real, sanitised response
   (`tests/fixtures/quts_hero_bandwidth.xml`).
+- `get_drive_health()` returned 12 of 18 drives, all with an empty `health`,
+  on QuTS hero (TS-h1887XU-RP, h5.2.10 and h6.0.3). There is no
+  `hdList/hdInfo` block there, and the flat sysinfo keys cover only the 3.5"
+  bays. Now also asks `disk/qsmart.cgi?func=all_hd_data`, which lists every
+  drive slot with `Health`, `Model` and temperature. A drive the flat keys
+  list keeps its number and gains a `health`, and its `model` is the
+  drive's model rather than the bay label. The two are matched by bay name
+  (`hd_pd_alias{n}` and `Disk_Alias`). Drives the flat keys leave out are
+  added after them, at `disk_num` plus their slot: on this NAS the 2.5"
+  bays are 13 to 18. Empty slots on the SMART page (`Disk_Status` -5, no
+  `Model`) are skipped. QTS 5.2.x should get a real `health` the same way.
+  If the SMART page isn't served, the flat keys are used alone, as before.
+  Tested against a real, sanitised response
+  (`tests/fixtures/quts_hero_qsmart.xml`).
 
 ## [1.1.3] - 2026-12-05
 
