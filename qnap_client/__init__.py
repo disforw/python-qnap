@@ -29,7 +29,7 @@ from .models import (
     VolumeStats,
 )
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 __all__ = [  # noqa: RUF022 - grouped by kind (client/exceptions/models), not alphabetical
     "QnapClient",

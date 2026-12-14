@@ -2,6 +2,38 @@
 
 All notable changes to `qnap-client` will be documented here.
 
+## [1.3.0] - 2026-12-14
+
+### Added
+- `get_storage_pools()` and a `StoragePool` model, also on
+  `NasData.storage_pools` from `get_all()`: each pool's status, size, used
+  and free space, alert threshold and whether it is over it, and whether it
+  is an SSD pool. Read from `disk/disk_manage.cgi?func=extra_get`, one
+  request for the list of pools and one per pool (TS-h1887XU-RP, QuTS hero
+  h5.2.10 and h6.0.3, where each is a ZFS pool). Returns an empty list when
+  the NAS reports no pools. Tested against real, sanitised responses
+  (`tests/fixtures/quts_hero_pool_*.xml`); live-verified against a standard
+  QTS NAS (Aurora, TS-464eU) returning an empty list, no crash.
+
+### Fixed
+- `get_drive_health()` returned 12 of 18 drives, all with an empty `health`,
+  on QuTS hero (TS-h1887XU-RP, h5.2.10 and h6.0.3). There is no
+  `hdList/hdInfo` block there, and the flat sysinfo keys cover only the 3.5"
+  bays. Now also asks `disk/qsmart.cgi?func=all_hd_data`, which lists every
+  drive slot with `Health`, `Model` and temperature. A drive the flat keys
+  already number keeps that number and gains `health`, and its `model`
+  becomes the drive's model rather than the bay label — the two are
+  matched by bay name (`hd_pd_alias{n}` and `Disk_Alias`). Drives the flat
+  keys leave out are added after them, at `disk_num` plus their slot.
+  Empty slots on the SMART page (`Disk_Status` -5, or no `Model`) are
+  skipped, so an unpopulated bay (e.g. an empty M.2 slot) never displaces
+  an existing drive's number. If the SMART page isn't served, or bay names
+  don't match, the flat keys are used alone, as before. Tested against a
+  real, sanitised response (`tests/fixtures/quts_hero_qsmart.xml`);
+  live-verified against a standard QTS NAS (Aurora, TS-464eU) — drive
+  numbers stayed at 1-4, now with real health and model data instead of
+  empty placeholders.
+
 ## [1.2.1] - 2026-12-11
 
 ### Fixed
@@ -104,53 +136,6 @@ full existing test suite passes unmodified against this rewrite.
   it is independent of the transport change (reproduces identically on
   unmodified `main`) and needs its own investigation into the real
   endpoint/parameter shape.
-
-## [Unreleased]
-
-### Added
-- `get_power_supplies()` and a `PowerSupply` model, also on
-  `NasData.power_supplies` from `get_all()`. Models with redundant power
-  supplies (TS-h1887XU-RP, QuTS hero h5.2.10) report each one in the sysinfo
-  response as `Power{n}Status`, `Power{n}Temp` and `PowerFanStatus{n}`.
-  Returns an empty list on models that don't send those keys. Tested against
-  the real response in `tests/fixtures/quts_hero_sysinfo.xml`.
-- `get_storage_pools()` and a `StoragePool` model, also on
-  `NasData.storage_pools` from `get_all()`: each pool's status, size, used
-  and free space, alert threshold and whether it is over it, and whether it
-  is an SSD pool. Read from `disk/disk_manage.cgi?func=extra_get`, one
-  request for the list of pools and one per pool (TS-h1887XU-RP, QuTS hero
-  h5.2.10 and h6.0.3, where each is a ZFS pool). Returns an empty list when
-  the NAS reports no pools. Tested against real, sanitised responses
-  (`tests/fixtures/quts_hero_pool_*.xml`).
-
-### Fixed
-- `get_fans()` returned an empty list on QuTS hero (TS-h1887XU-RP, h5.2.10
-  and h6.0.3). The response has no `sysfan` block; fan speeds are flat
-  numbered keys on `func/ownContent/root` (`sysfan_count`,
-  `sysfan1`..`sysfanN`). Falls back to those when the block is absent.
-  Tested against a real, sanitised sysinfo response
-  (`tests/fixtures/quts_hero_sysinfo.xml`).
-- `get_network_interfaces()` reported 0 for rx/tx on QuTS hero
-  (TS-h1887XU-RP, h5.2.10 and h6.0.3). `chart_func=net_usage` has no `net`
-  block there, and returns only `authPassed` 0 to a delegated System
-  Monitoring account. Falls back to `chart_func=bandwidth`, which answers
-  both account types, when the `net` block is absent or empty. Tested
-  against a real, sanitised response
-  (`tests/fixtures/quts_hero_bandwidth.xml`).
-- `get_drive_health()` returned 12 of 18 drives, all with an empty `health`,
-  on QuTS hero (TS-h1887XU-RP, h5.2.10 and h6.0.3). There is no
-  `hdList/hdInfo` block there, and the flat sysinfo keys cover only the 3.5"
-  bays. Now also asks `disk/qsmart.cgi?func=all_hd_data`, which lists every
-  drive slot with `Health`, `Model` and temperature. A drive the flat keys
-  list keeps its number and gains a `health`, and its `model` is the
-  drive's model rather than the bay label. The two are matched by bay name
-  (`hd_pd_alias{n}` and `Disk_Alias`). Drives the flat keys leave out are
-  added after them, at `disk_num` plus their slot: on this NAS the 2.5"
-  bays are 13 to 18. Empty slots on the SMART page (`Disk_Status` -5, no
-  `Model`) are skipped. QTS 5.2.x should get a real `health` the same way.
-  If the SMART page isn't served, the flat keys are used alone, as before.
-  Tested against a real, sanitised response
-  (`tests/fixtures/quts_hero_qsmart.xml`).
 
 ## [1.1.3] - 2026-12-05
 
