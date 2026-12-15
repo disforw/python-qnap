@@ -852,7 +852,7 @@ class QnapClient:
                 {"func": "extra_get", "extra_vol_index": "1"},
             )
             root = self._root(text)
-        except (aiohttp.ClientResponseError, QnapAPIError) as exc:
+        except (QnapAPIError, QnapPermissionError) as exc:
             _LOGGER.debug("Volume index unavailable: %s", exc)
             return {}
 
@@ -874,7 +874,7 @@ class QnapClient:
 
         try:
             pools = {pool.pool_id: pool for pool in await self.get_storage_pools()}
-        except (aiohttp.ClientResponseError, QnapAPIError) as exc:
+        except (QnapAPIError, QnapPermissionError) as exc:
             _LOGGER.debug("Storage pools unavailable: %s", exc)
             return {}
 

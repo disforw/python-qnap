@@ -744,15 +744,17 @@ async def test_volumes_thick_volume_not_capped(client: QnapClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_volumes_without_volume_index(client: QnapClient) -> None:
-    """A NAS that doesn't serve the volume index reports volumes as before."""
+@pytest.mark.parametrize("status", [404, 403])
+async def test_volumes_without_volume_index(client: QnapClient, status: int) -> None:
+    """A NAS that doesn't serve the volume index, or refuses it to this
+    account, reports volumes as before."""
     with aioresponses() as m:
         m.post(LOGIN_URL, body=LOGIN_OK)
         m.get(
             RE_DISK_USAGE,
             body=(FIXTURES / "quts_hero_disk_usage.xml").read_text(encoding="utf-8"),
         )
-        m.get(RE_VOL_INDEX, status=404)
+        m.get(RE_VOL_INDEX, status=status)
         await client._ensure_session()
         await client.login()
         volumes = {v.name: v for v in await client.get_volumes()}
