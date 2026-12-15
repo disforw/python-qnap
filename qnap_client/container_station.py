@@ -1,18 +1,22 @@
 """Container Station async client for QNAP NAS.
 
-Uses the QNAP Container Station REST API:
-- v3 API (list containers): QTS SID as Bearer token
-- v1 API (start/stop/restart): CS_SESS_ID cookie via separate CS login
+Uses the QNAP Container Station v3 REST API, with the QTS SID as a
+Bearer token (no separate CS login). This works on QTS 5.x and
+Container Station 3.x.
+
+Every request goes through QnapClient's shared transport (``_request``),
+the same one ``get_system_info()`` and friends use — not a separate,
+ad hoc implementation. That means consistent timeout handling, no
+redirect-following, and the same sanitized, typed exceptions.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING, Any
 
-import aiohttp
-
-from .exceptions import QnapAPIError, QnapAuthError, QnapConnectionError
+from .exceptions import QnapAPIError, QnapAuthError
 from .models import Container
 
 if TYPE_CHECKING:
@@ -25,10 +29,7 @@ class ContainerStationClient:
     """Client for QNAP Container Station API.
 
     Requires an authenticated QnapClient instance — reuses its aiohttp
-    session and host/port/ssl configuration.
-
-    All requests use the QTS SID as a Bearer token (no separate CS login).
-    This works on QTS 5.x and Container Station 3.x.
+    session, transport, and host/port/ssl configuration.
 
     Usage::
 
@@ -42,13 +43,18 @@ class ContainerStationClient:
         """Initialize using an authenticated QnapClient."""
         self._client = client
 
-        scheme = "https" if client._ssl else "http"  # noqa: SLF001
-        base = f"{scheme}://{client._host}:{client._port}/container-station/api"  # noqa: SLF001
+        scheme = "https" if client._ssl else "http"
+        base = f"{scheme}://{client._host}:{client._port}/container-station/api"
         self._base_v3 = f"{base}/v3"
 
     def _bearer_headers(self) -> dict[str, str]:
-        """Return Authorization header using current QTS SID."""
-        sid = self._client._sid  # noqa: SLF001
+        """Return Authorization header using the current QTS SID.
+
+        Read fresh on every call — including a retried call after a
+        re-login — rather than captured once, since a retry only helps if
+        it carries the new SID, not the stale one that just got rejected.
+        """
+        sid = self._client._sid
         if sid is None:
             raise QnapAuthError("QnapClient is not authenticated")
         return {"Authorization": f"Bearer {sid}"}
@@ -60,33 +66,26 @@ class ContainerStationClient:
     async def get_containers(self) -> list[Container]:
         """Return all containers with id, name, status, image, type.
 
-        Uses the v3 API with the QTS SID (Bearer token).
-
-        Returns:
-            List of Container dataclasses.
+        Read-only: retried once on a 401, same as any other read through
+        the client (see QnapClient._with_relogin_retry).
 
         Raises:
-            QnapAuthError: If not authenticated.
-            QnapAPIError: On bad response.
+            QnapAuthError: If not authenticated, or the retry also fails.
+            QnapPermissionError: HTTP 403.
+            QnapAPIError: On a bad or malformed response.
             QnapConnectionError: On network failure.
         """
-        session = await self._client._ensure_session()  # noqa: SLF001
-        try:
-            async with session.get(
+        text = await self._client._with_relogin_retry(
+            lambda: self._client._request(
+                "GET",
                 f"{self._base_v3}/containers",
                 headers=self._bearer_headers(),
-            ) as resp:
-                if resp.status == 401:
-                    raise QnapAuthError("Container Station: Bearer token rejected")
-                if resp.status != 200:
-                    raise QnapAPIError(
-                        f"Container Station list failed: HTTP {resp.status}"
-                    )
-                data: dict[str, Any] = await resp.json()
-        except aiohttp.ClientConnectorError as err:
-            raise QnapConnectionError(
-                f"Cannot connect to Container Station: {err}"
-            ) from err
+            )
+        )
+        try:
+            data: dict[str, Any] = json.loads(text)
+        except ValueError:
+            raise QnapAPIError("Container Station returned invalid JSON") from None
 
         items_raw: list[dict[str, Any]] = data.get("data", {}).get("items", [])
         return [
@@ -105,6 +104,21 @@ class ContainerStationClient:
     ) -> None:
         """Perform an action on a container using the v3 API (Bearer token).
 
+        Deliberately not retried on a 401 — this mutates container state,
+        and a transparent retry-and-resend of a start/stop/restart action
+        after an unobserved session change is a different, higher-stakes
+        risk than retrying a read. Call login() and retry yourself if you
+        want that; this always sends exactly one request.
+
+        The real API shape — found by extracting it from the Container
+        Station web UI's own JS bundle, since it doesn't match what any
+        reasonable guess from the URL structure of the other v3 endpoints
+        would suggest: a single PUT to ``/v3/containers/{action}`` (not a
+        per-container URL), with the id(s) grouped by type in the JSON
+        body, e.g. ``{"docker": ["<id>"]}``. A 200 only means the action
+        was *queued* — Container Station runs it as an async task and
+        returns a task ID; this does not wait for or confirm it finished.
+
         Args:
             container_id: Container ID from get_containers().
             container_type: "docker" or "lxc".
@@ -113,7 +127,8 @@ class ContainerStationClient:
         Raises:
             ValueError: If action is not valid.
             QnapAuthError: If authentication fails.
-            QnapAPIError: If the action fails.
+            QnapPermissionError: HTTP 403.
+            QnapAPIError: If the action fails (http_status carries the code).
             QnapConnectionError: On network failure.
         """
         if action not in ("start", "stop", "restart"):
@@ -121,26 +136,13 @@ class ContainerStationClient:
                 f"Invalid container action: {action!r}. Must be start, stop, or restart."
             )
 
-        session = await self._client._ensure_session()  # noqa: SLF001
-        url = f"{self._base_v3}/containers/{container_type}/{container_id}/{action}"
-
-        try:
-            async with session.post(
-                url, headers=self._bearer_headers()
-            ) as resp:
-                if resp.status == 401:
-                    raise QnapAuthError(
-                        f"Container Station: Bearer token rejected for {action}"
-                    )
-                if resp.status not in (200, 204):
-                    body = await resp.text()
-                    raise QnapAPIError(
-                        f"Container {action} failed: HTTP {resp.status} — {body[:200]}"
-                    )
-        except aiohttp.ClientConnectorError as err:
-            raise QnapConnectionError(
-                f"Cannot connect to Container Station: {err}"
-            ) from err
+        url = f"{self._base_v3}/containers/{action}"
+        await self._client._request(
+            "PUT",
+            url,
+            headers={**self._bearer_headers(), "Content-Type": "application/json"},
+            data=json.dumps({container_type: [container_id]}),
+        )
 
     async def start_container(
         self, container_id: str, container_type: str = "docker"
