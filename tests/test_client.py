@@ -9,7 +9,7 @@ import pytest
 from aioresponses import aioresponses
 
 from qnap_client import QnapClient, QnapAuthError
-from qnap_client.models import DriveHealth, FanStatus, FirmwareUpdate, PowerSupply, StoragePool, SystemHealth, NetworkInterface
+from qnap_client.models import DriveHealth, FanStatus, FirmwareUpdate, PowerSupply, StoragePool, SystemHealth, NetworkInterface, VolumeStats
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -26,6 +26,12 @@ RE_NET_USAGE = re.compile(
 )
 RE_BANDWIDTH = re.compile(
     r"http://192\.168\.1\.100:8080/cgi-bin/management/chartReq\.cgi.*chart_func=bandwidth.*"
+)
+RE_DISK_USAGE = re.compile(
+    r"http://192\.168\.1\.100:8080/cgi-bin/management/chartReq\.cgi.*chart_func=disk_usage.*"
+)
+RE_VOL_INDEX = re.compile(
+    r"http://192\.168\.1\.100:8080/cgi-bin/disk/disk_manage\.cgi.*extra_vol_index=1.*"
 )
 RE_QSMART = re.compile(r"http://192\.168\.1\.100:8080/cgi-bin/disk/qsmart\.cgi.*")
 RE_POOL_INDEX = re.compile(
@@ -656,3 +662,101 @@ async def test_storage_pools_skips_pool_without_figures(client: QnapClient) -> N
         await client.login()
         pools = await client.get_storage_pools()
     assert [pool.pool_id for pool in pools] == [2]
+
+
+def _mock_quts_hero_storage(m: aioresponses, volume_index: str | None = None) -> None:
+    """Serve the real QuTS hero disk usage, volume index and pool responses."""
+    for pattern, name in (
+        (RE_DISK_USAGE, "quts_hero_disk_usage.xml"),
+        (RE_VOL_INDEX, "quts_hero_volume_index.xml"),
+        (RE_POOL_INDEX, "quts_hero_pool_index.xml"),
+        (RE_POOL_INFO_1, "quts_hero_pool_info_1.xml"),
+        (RE_POOL_INFO_2, "quts_hero_pool_info_2.xml"),
+    ):
+        body = (FIXTURES / name).read_text(encoding="utf-8")
+        if pattern is RE_VOL_INDEX and volume_index is not None:
+            body = volume_index
+        m.get(pattern, body=body)
+
+
+@pytest.mark.asyncio
+async def test_volumes_quts_hero_thin_free_capped_at_pool(client: QnapClient) -> None:
+    """get_volumes caps a thin volume's free space at what its pool has left.
+
+    Regression test: on a TS-h1887XU-RP every shared folder is a thin volume
+    and reported the whole pool, less its own data, as free. The fixtures
+    are real responses from that NAS (QuTS hero h5.2.10) with the hostname
+    and share names replaced. Pool 2 is 152.8 TB with 47.4 TB free.
+    """
+    with aioresponses() as m:
+        m.post(LOGIN_URL, body=LOGIN_OK)
+        _mock_quts_hero_storage(m)
+        await client._ensure_session()
+        await client.login()
+        volumes = {v.name: v for v in await client.get_volumes()}
+    assert len(volumes) == 12
+
+    # On pool 2, no quota: reported 77.7 TB free, the pool has 47.4 TB.
+    library = volumes["Library"]
+    assert library.used_bytes == 75138236665856
+    assert library.free_bytes == 47397390587546
+    assert library.total_bytes == library.used_bytes + library.free_bytes
+
+    # On pool 2 with a 1 TiB quota, which is less than the pool has left.
+    assert volumes["homes"] == VolumeStats(
+        name="homes",
+        total_bytes=1099511627776,
+        used_bytes=28626944,
+        free_bytes=1099483000832,
+        status="0",
+    )
+
+    # On pool 1, the SSD pool, which has 1.96 TB free.
+    assert volumes["Container"].free_bytes == 1964658414716
+
+
+@pytest.mark.asyncio
+async def test_volumes_thick_volume_not_capped(client: QnapClient) -> None:
+    """A thick volume keeps its own free space, whatever its pool has left.
+
+    The real volume index edited by hand, since every data volume on the NAS
+    it came from is thin: Library (volume 11) is marked thick.
+    """
+    index = (FIXTURES / "quts_hero_volume_index.xml").read_text(encoding="utf-8")
+    start = index.index("<vol_no>11</vol_no>")
+    end = index.index("</row>", start)
+    row = index[start:end]
+    assert "<thin_volume>yes</thin_volume>" in row
+    index = (
+        index[:start]
+        + row.replace("<thin_volume>yes</thin_volume>", "<thin_volume>no</thin_volume>")
+        + index[end:]
+    )
+    with aioresponses() as m:
+        m.post(LOGIN_URL, body=LOGIN_OK)
+        _mock_quts_hero_storage(m, volume_index=index)
+        await client._ensure_session()
+        await client.login()
+        volumes = {v.name: v for v in await client.get_volumes()}
+    assert volumes["Library"].total_bytes == 152832116260864
+    assert volumes["Library"].free_bytes == 77693879595008
+    assert volumes["Archive"].free_bytes == 47397390587546
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [404, 403])
+async def test_volumes_without_volume_index(client: QnapClient, status: int) -> None:
+    """A NAS that doesn't serve the volume index, or refuses it to this
+    account, reports volumes as before."""
+    with aioresponses() as m:
+        m.post(LOGIN_URL, body=LOGIN_OK)
+        m.get(
+            RE_DISK_USAGE,
+            body=(FIXTURES / "quts_hero_disk_usage.xml").read_text(encoding="utf-8"),
+        )
+        m.get(RE_VOL_INDEX, status=status)
+        await client._ensure_session()
+        await client.login()
+        volumes = {v.name: v for v in await client.get_volumes()}
+    assert volumes["Library"].total_bytes == 152832116260864
+    assert volumes["Library"].free_bytes == 77693879595008

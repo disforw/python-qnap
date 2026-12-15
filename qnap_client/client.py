@@ -791,6 +791,8 @@ class QnapClient:
             use_raw = [use_raw]
         use_by_value = {u.get("volumeValue"): u for u in use_raw if isinstance(u, dict)}
 
+        pool_free = await self._get_thin_volume_pool_free()
+
         results: list[VolumeStats] = []
         for vol in vols_raw:
             if not isinstance(vol, dict):
@@ -809,6 +811,14 @@ class QnapClient:
             free = _int(vol, "sizeFree") or _int(use, "free_size")
             used = _int(vol, "sizeUsed") or (total - free if total >= free else 0)
 
+            # A thin volume can't hold more than its pool has left, whatever
+            # size the NAS gives it. Bring total down too, so it stays
+            # used + free.
+            cap = pool_free.get(str(vol.get("volumeValue")))
+            if cap is not None and free > cap:
+                free = cap
+                total = used + free
+
             results.append(
                 VolumeStats(
                     name=vol.get("volumeLabel", vol.get("label", "")),
@@ -819,6 +829,61 @@ class QnapClient:
                 )
             )
         return results
+
+    async def _get_thin_volume_pool_free(self) -> dict[str, int]:
+        """Return the free space of the pool behind each thin volume.
+
+        For get_volumes(), keyed by volume number (volumeValue there, vol_no
+        here). On QuTS hero (captured from a TS-h1887XU-RP on h5.2.10, same
+        on h6.0.3) every shared folder is a thin volume on a ZFS pool, and
+        disk_usage gives each one the pool's whole capacity as its size, so
+        its free space comes out as the pool's size less that one folder. A
+        folder holding under 1 TiB showed 138 TiB free on a 139 TiB pool that
+        had 43 TiB left.
+
+        disk_manage.cgi?func=extra_get&extra_vol_index=1 lists each volume
+        with its poolID and thin_volume (yes or no). Thick volumes have their
+        space set aside, so they are left out. Empty if the NAS doesn't serve
+        the list or has no pools.
+        """
+        try:
+            text = await self._get(
+                "/cgi-bin/disk/disk_manage.cgi",
+                {"func": "extra_get", "extra_vol_index": "1"},
+            )
+            root = self._root(text)
+        except (QnapAPIError, QnapPermissionError) as exc:
+            _LOGGER.debug("Volume index unavailable: %s", exc)
+            return {}
+
+        index = root.get("Volume_Index") if isinstance(root, dict) else None
+        rows = index.get("row", []) if isinstance(index, dict) else []
+        if isinstance(rows, dict):
+            rows = [rows]
+
+        thin: dict[str, int] = {}
+        for row in rows:
+            if not isinstance(row, dict) or row.get("thin_volume") != "yes":
+                continue
+            try:
+                thin[str(row.get("vol_no"))] = int(row.get("poolID"))
+            except (ValueError, TypeError):
+                continue
+        if not thin:
+            return {}
+
+        try:
+            pools = {pool.pool_id: pool for pool in await self.get_storage_pools()}
+        except (QnapAPIError, QnapPermissionError) as exc:
+            _LOGGER.debug("Storage pools unavailable: %s", exc)
+            return {}
+
+        # A pool with no size came back without its figures: don't cap on it.
+        return {
+            vol_no: pools[pool_id].free_bytes
+            for vol_no, pool_id in thin.items()
+            if pool_id in pools and pools[pool_id].total_bytes > 0
+        }
 
     async def get_storage_pools(self) -> list[StoragePool]:
         """Return storage pool capacity and health (empty list if none).

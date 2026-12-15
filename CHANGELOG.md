@@ -2,6 +2,22 @@
 
 All notable changes to `qnap-client` will be documented here.
 
+## [Unreleased]
+
+### Fixed
+- `get_volumes()` reported far more free space than there was for thin
+  volumes on QuTS hero (TS-h1887XU-RP, h5.2.10 and h6.0.3). Every shared
+  folder there is a thin volume on a ZFS pool, and `chart_func=disk_usage`
+  gives each one the pool's whole capacity as its size: a folder holding
+  under 1 TiB showed 138 TiB free on a pool with 43 TiB left. `free_bytes`
+  is now capped at the free space of the volume's pool, and `total_bytes`
+  comes down with it so it stays `used_bytes + free_bytes`. Uses
+  `disk/disk_manage.cgi?func=extra_get&extra_vol_index=1` to find each
+  volume's pool and whether it is thin. Thick volumes, and volumes on a NAS
+  that doesn't serve that list, are reported as before. Tested against
+  real, sanitised responses (`tests/fixtures/quts_hero_disk_usage.xml`,
+  `quts_hero_volume_index.xml`).
+
 ## [1.3.0] - 2026-12-14
 
 ### Added
