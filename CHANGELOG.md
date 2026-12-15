@@ -2,6 +2,14 @@
 
 All notable changes to `qnap-client` will be documented here.
 
+## [Unreleased]
+
+### Fixed
+- `get_storage_pools()` raised `QnapPermissionError` when the NAS refused
+  the pool index with an HTTP 403, where a 404 gives an empty list. Since
+  1.2.0 a 403 is its own exception and not a `QnapAPIError`, so it wasn't
+  caught. A refused index now gives an empty list too.
+
 ## [1.3.0] - 2026-12-14
 
 ### Added

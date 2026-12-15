@@ -828,7 +828,7 @@ class QnapClient:
         extra_pool_index=1 lists the pool IDs as Pool_Index/row, and with
         Pool_Info=1&poolID={n} gives one row of figures for that pool. Both
         answer a delegated System Monitoring account. A NAS that doesn't
-        serve the index gives an empty list.
+        serve the index, or refuses it to this account, gives an empty list.
         """
         try:
             text = await self._get(
@@ -836,7 +836,7 @@ class QnapClient:
                 {"func": "extra_get", "extra_pool_index": "1"},
             )
             index_rows = self._pool_rows(text)
-        except (aiohttp.ClientResponseError, QnapAPIError) as exc:
+        except (QnapAPIError, QnapPermissionError) as exc:
             _LOGGER.debug("Storage pool index unavailable: %s", exc)
             return []
 

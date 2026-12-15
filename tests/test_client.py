@@ -625,14 +625,19 @@ async def test_storage_pools_quts_hero(client: QnapClient) -> None:
 
 @pytest.mark.asyncio
 async def test_storage_pools_not_reported(client: QnapClient) -> None:
-    """A NAS with no pool index gives an empty list, however it says so."""
+    """A NAS with no pool index gives an empty list, however it says so.
+
+    So does one that refuses the index to this account.
+    """
     with aioresponses() as m:
         m.post(LOGIN_URL, body=LOGIN_OK)
         m.get(RE_POOL_INDEX, body=HEALTH_OK)
         m.get(RE_POOL_INDEX, status=404)
         m.get(RE_POOL_INDEX, body="Not found")
+        m.get(RE_POOL_INDEX, status=403)
         await client._ensure_session()
         await client.login()
+        assert await client.get_storage_pools() == []
         assert await client.get_storage_pools() == []
         assert await client.get_storage_pools() == []
         assert await client.get_storage_pools() == []
