@@ -2,6 +2,26 @@
 
 All notable changes to `qnap-client` will be documented here.
 
+## [1.3.1] - 2026-12-15
+
+### Fixed
+- `get_external_drives()` never carried any external drive data, on any
+  firmware, since v1.0.0 — not "empty list when nothing's connected,"
+  genuinely broken. It called `chart_func=disk_usage`
+  (`management/chartReq.cgi`) looking for an `externalDriveList` key the
+  response never has. Reported live on a TS-453D with a drive attached
+  (disforw/qnap#23); reproduced on Aurora (TS-464eU) with a USB drive
+  plugged in. The real endpoint, found in `python-qnapstats`'s
+  `get_storage_information_on_external_device()`: a POST to
+  `disk/disk_manage.cgi` with `func=external_get_all`, one `Disk_Vol` per
+  connected USB/eSATA drive. Added `_post()`/`_post_once()` request
+  helpers (the client only had GET before) mirroring `_get()`'s
+  relogin-retry. That endpoint only gives capacity as humanized strings
+  (`"931.51 GB"`, `"13.50 GB"`), never raw bytes, so they're parsed as
+  binary units (GiB/TiB) to match how every other size in this client is
+  treated. Live-verified against Aurora with a USB drive attached: name
+  `70391 - Transfer`, 931.51 GiB total, 13.50 GiB used.
+
 ## [1.3.0] - 2026-12-14
 
 ### Added
