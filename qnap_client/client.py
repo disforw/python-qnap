@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-from typing import Any, Self
+import re
+from typing import Any, ClassVar, Self
 
 import aiohttp
 import xmltodict
@@ -225,6 +226,37 @@ class QnapClient:
             f"{self._base}{path}",
             session=self._active_session,
             params=all_params,
+        )
+
+    async def _post(
+        self,
+        path: str,
+        data: dict[str, str] | None = None,
+        *,
+        allow_relogin: bool = True,
+    ) -> str:
+        """POST a URL, appending the session SID to the form body, return response text.
+
+        Mirrors _get(): same relogin-retry behavior via _with_relogin_retry.
+        A few QNAP endpoints (e.g. external drive listing) only answer a
+        POST with the SID in the form body, the way python-qnapstats sends
+        it, rather than a GET with it in the query string.
+        """
+        if self._sid is None:
+            raise QnapAuthError("Not logged in — call login() first")
+        return await self._with_relogin_retry(
+            lambda: self._post_once(path, data), allow_relogin=allow_relogin
+        )
+
+    async def _post_once(self, path: str, data: dict[str, str] | None) -> str:
+        """Single POST attempt, no retry. Callers needing retry use _post()."""
+        all_data = dict(data or {})
+        all_data["sid"] = self._sid
+        return await self._request(
+            "POST",
+            f"{self._base}{path}",
+            session=self._active_session,
+            data=all_data,
         )
 
     def _check_status(self, status: int) -> None:
@@ -1020,37 +1052,80 @@ class QnapClient:
         return results
 
     async def get_external_drives(self) -> list[ExternalDrive]:
-        """Return stats for externally-connected drives (empty list if none)."""
-        text = await self._get(
-            "/cgi-bin/management/chartReq.cgi",
-            {"chart_func": "disk_usage", "disk_select": "all", "include": "all"},
+        """Return stats for externally-connected drives (empty list if none).
+
+        The chart_func=disk_usage GET this used to call never carried
+        external drive data at all — live-verified empty on a TS-464eU and
+        reported empty on a TS-453D even with a drive connected
+        (disforw/qnap#23). python-qnapstats' get_storage_information_on_
+        external_device() showed the real endpoint: a POST to
+        disk/disk_manage.cgi with func=external_get_all, carrying one
+        Disk_Vol per connected USB/eSATA drive — live-verified on Aurora
+        with a USB drive attached.
+
+        That endpoint only gives capacity as humanized strings
+        ("931.51 GB", "13.50 GB"), never raw bytes, so they're parsed with
+        the same binary (GiB/TiB) convention this client uses everywhere
+        else bytes are shown, to stay internally consistent.
+        """
+        text = await self._post(
+            "/cgi-bin/disk/disk_manage.cgi", {"func": "external_get_all"}
         )
         root = self._root(text)
-        ext_raw = root.get("externalDriveList", {}).get("drive", [])
+        vols_raw = root.get("Disk_Vol", [])
 
-        if isinstance(ext_raw, dict):
-            ext_raw = [ext_raw]
+        if isinstance(vols_raw, dict):
+            vols_raw = [vols_raw]
 
         results: list[ExternalDrive] = []
-        for drv in ext_raw:
-            if not isinstance(drv, dict):
+        for vol in vols_raw:
+            if not isinstance(vol, dict):
                 continue
 
-            def _bytes(key: str) -> int:
-                raw = drv.get(key, "0")
-                try:
-                    return int(raw)
-                except (ValueError, TypeError):
-                    return 0
+            name = (
+                vol.get("Share_Folder")
+                or vol.get("Vol_Label")
+                or vol.get("Disk_Model")
+                or ""
+            )
 
             results.append(
                 ExternalDrive(
-                    name=drv.get("name", ""),
-                    total_bytes=_bytes("sizeTotal"),
-                    used_bytes=_bytes("sizeUsed"),
+                    name=name,
+                    total_bytes=self._parse_human_size(vol.get("total_size", "")),
+                    used_bytes=self._parse_human_size(vol.get("used_size", "")),
                 )
             )
         return results
+
+    _SIZE_MULTIPLIERS: ClassVar[dict[str, int]] = {
+        "B": 1,
+        "KB": 1024,
+        "MB": 1024**2,
+        "GB": 1024**3,
+        "TB": 1024**4,
+        "PB": 1024**5,
+    }
+
+    @classmethod
+    def _parse_human_size(cls, value: str) -> int:
+        """Parse a humanized size string (e.g. "931.51 GB") to bytes.
+
+        Treats the unit as binary (GiB/TiB/...), matching how this client
+        divides raw bytes everywhere else it shows a size. Returns 0 for
+        anything that doesn't parse — an honest unknown, not a crash.
+        """
+        match = re.match(r"\s*([\d.]+)\s*([A-Za-z]+)", value or "")
+        if not match:
+            return 0
+        number, unit = match.groups()
+        multiplier = cls._SIZE_MULTIPLIERS.get(unit.upper())
+        if multiplier is None:
+            return 0
+        try:
+            return round(float(number) * multiplier)
+        except (ValueError, TypeError):
+            return 0
 
     async def get_all(self) -> NasData:
         """Fetch all NAS data in parallel and return a NasData aggregate."""
